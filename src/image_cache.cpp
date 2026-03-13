@@ -24,10 +24,15 @@ std::string ImageCache::getCatboxUrl(const std::string& artPath) {
 
     std::lock_guard<std::mutex> lock(cacheMutex);
 
-    // Check cache first
+    // Check cache first (re-upload if expired)
     auto it = cache.find(artPath);
     if (it != cache.end()) {
-        return it->second;
+        auto elapsed = std::chrono::steady_clock::now() - it->second.uploadedAt;
+        if (elapsed < CACHE_TTL) {
+            return it->second.url;
+        }
+        std::cout << "[ImageCache] Cache expired, re-uploading: " << artPath << std::endl;
+        cache.erase(it);
     }
 
     // Download from Plex
@@ -38,7 +43,7 @@ std::string ImageCache::getCatboxUrl(const std::string& artPath) {
         return "";
     }
 
-    std::cout << "[ImageCache] Downloaded " << imageData.size() << " bytes, uploading to catbox..." << std::endl;
+    std::cout << "[ImageCache] Downloaded " << imageData.size() << " bytes, uploading to litterbox..." << std::endl;
 
     // Upload to catbox
     std::string catboxUrl = uploadToCatbox(imageData);
@@ -49,8 +54,8 @@ std::string ImageCache::getCatboxUrl(const std::string& artPath) {
 
     std::cout << "[ImageCache] Uploaded: " << catboxUrl << std::endl;
 
-    // Cache the result
-    cache[artPath] = catboxUrl;
+    // Cache the result with timestamp
+    cache[artPath] = {catboxUrl, std::chrono::steady_clock::now()};
     return catboxUrl;
 }
 
@@ -150,6 +155,12 @@ std::string ImageCache::uploadToCatbox(const std::vector<uint8_t>& imageData) {
         "fileupload\r\n";
     body.insert(body.end(), part1.begin(), part1.end());
 
+    // time field (1 hour expiry)
+    std::string partTime = "--" + boundary + "\r\n"
+        "Content-Disposition: form-data; name=\"time\"\r\n\r\n"
+        "1h\r\n";
+    body.insert(body.end(), partTime.begin(), partTime.end());
+
     // file field
     std::string part2 = "--" + boundary + "\r\n"
         "Content-Disposition: form-data; name=\"fileToUpload\"; filename=\"image.jpg\"\r\n"
@@ -168,13 +179,13 @@ std::string ImageCache::uploadToCatbox(const std::vector<uint8_t>& imageData) {
 
     if (!hSession) return result;
 
-    HINTERNET hConnect = WinHttpConnect(hSession, L"catbox.moe", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hConnect = WinHttpConnect(hSession, L"litterbox.catbox.moe", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) {
         WinHttpCloseHandle(hSession);
         return result;
     }
 
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/user/api.php",
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/resources/internals/api.php",
         nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
 
     if (!hRequest) {
@@ -190,7 +201,7 @@ std::string ImageCache::uploadToCatbox(const std::vector<uint8_t>& imageData) {
 
     if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
         body.data(), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0)) {
-        std::cerr << "[ImageCache] Catbox send failed: " << GetLastError() << std::endl;
+        std::cerr << "[ImageCache] Litterbox send failed: " << GetLastError() << std::endl;
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
@@ -198,7 +209,7 @@ std::string ImageCache::uploadToCatbox(const std::vector<uint8_t>& imageData) {
     }
 
     if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-        std::cerr << "[ImageCache] Catbox receive failed: " << GetLastError() << std::endl;
+        std::cerr << "[ImageCache] Litterbox receive failed: " << GetLastError() << std::endl;
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
